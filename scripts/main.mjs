@@ -1,5 +1,6 @@
 const ID = "shared-token-turns";
 const busy = new Set();
+const rolling = new WeakMap();
 
 function groups(combat) {
   return combat.getFlag(ID, "groups") ?? [];
@@ -27,6 +28,58 @@ function companions(combat, c) {
 function installCombat() {
   const Base = CONFIG.Combat.documentClass;
   CONFIG.Combat.documentClass = class SharedTurnCombat extends Base {
+    // The tracker displays one slot, but effects and actions belong to the
+    // individual combatants. Never return members of an unrelated turn.
+    getSharedTurnMembers(leader = this.combatant) {
+      if (!leader) return [];
+      return [leader, ...companions(this, leader)];
+    }
+
+    async rollInitiative(ids, options = {}) {
+      const requested = [...new Set(Array.isArray(ids) ? ids : [ids])];
+      const defs = groups(this);
+      if (!defs.length) return super.rollInitiative(requested, options);
+      // Both dnd5e rollAll and rollNPC pass unrolled combatant IDs here.
+      // Filter before rolling so no extra rolls, messages or reactions fire.
+      const {representative} = layout(this.combatants.contents, defs);
+      const pending = rolling.get(this) ?? new Set();
+      rolling.set(this, pending);
+      const rolls = new Set();
+      const selected = new Map();
+      for (const id of requested) {
+        const leader = representative.get(id);
+        if (!leader) { rolls.add(id); continue; }
+        if (pending.has(leader.id) || !leader.isOwner) continue;
+        selected.set(leader.id, leader);
+        // A previously rolled leader plus an unrolled companion is a
+        // fill-in, not a request to re-roll the leader's initiative.
+        if (id === leader.id || leader.initiative == null || this.combatants.get(id)?.initiative != null) {
+          rolls.add(leader.id);
+        }
+      }
+      for (const id of selected.keys()) pending.add(id);
+      try {
+        if (rolls.size) await super.rollInitiative([...rolls], options);
+        const updates = [];
+        const recover = [];
+        for (const [id, leader] of selected) {
+          if (this.combatants.get(id) !== leader || !Number.isFinite(leader.initiative)) continue;
+          for (const member of companions(this, leader)) {
+            if (!member.isOwner || (!rolls.has(id) && member.initiative != null)) continue;
+            if (member.initiative !== leader.initiative) {
+              updates.push({_id:member.id, initiative:leader.initiative});
+            }
+            if (rolls.has(id) && member.actor && !member.isDefeated) recover.push(member);
+          }
+        }
+        if (updates.length) await this.updateEmbeddedDocuments("Combatant", updates, {turnEvents:false});
+        for (const member of recover) await member.recoverCombatUses(["initiative"]);
+        return this;
+      } finally {
+        for (const id of selected.keys()) pending.delete(id);
+      }
+    }
+
     setupTurns() {
       const sorted = super.setupTurns();
       if (!groups(this).length) return sorted;
@@ -39,7 +92,8 @@ function installCombat() {
     async _onStartTurn(c, ...args) {
       await super._onStartTurn(c, ...args);
       for (const member of companions(this, c)) {
-        if (member.actor && !member.isDefeated) await member.recoverCombatUses(["turn", "turnStart"]);
+        // dnd5e already recovers "turn" on all combatants.
+        if (member.actor && !member.isDefeated) await member.recoverCombatUses(["turnStart"]);
       }
     }
 
@@ -82,7 +136,7 @@ async function edit(combat, dissolve) {
   }
   busy.add(combat.id);
   try {
-    await combat.update(changes);
+    await combat.update(changes, {turnEvents:false});
     ui.notifications.info(dissolve ? "已解除共用回合。" : "已建立共用回合。");
   } catch (error) {
     console.error(ID, error);
