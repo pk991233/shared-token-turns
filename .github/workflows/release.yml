@@ -19,7 +19,28 @@ jobs:
           id=$(jq -er .id module.json)
           tag=v$(jq -er .version module.json)
           node --check scripts/main.mjs
+          node --test tests/*.test.mjs
+          jq -e '.compatibility.verified | strings | test("^[0-9]+([.][0-9]+)*$")' module.json
+          jq -e --arg url "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/module.json" '.manifest == $url' module.json
           jq -e --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$id.zip" '.download == $url' module.json
           zip -q -r "$id.zip" module.json scripts
           unzip -p "$id.zip" module.json | cmp - module.json
           gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes "統一先攻與共用回合。GM 選取兩個以上已加入遭遇的 Token，在戰鬥追蹤器按「共用回合」。" module.json "$id.zip"
+      - name: Verify public Foundry update and ZIP
+        run: |
+          set -euo pipefail
+          check_asset() {
+            local field="$1" file="$2" url
+            url=$(jq -er ".$field" module.json)
+            for attempt in 1 2 3 4 5 6; do
+              if curl -fsSL "$url" -o "$RUNNER_TEMP/$file" && cmp -s "$file" "$RUNNER_TEMP/$file"; then
+                sha256sum "$file"
+                return 0
+              fi
+              sleep 5
+            done
+            echo "::error::Public download did not match $file"
+            return 1
+          }
+          check_asset manifest module.json
+          check_asset download "$(jq -er .id module.json).zip"
